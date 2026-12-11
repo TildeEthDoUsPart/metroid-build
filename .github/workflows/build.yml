@@ -68,29 +68,29 @@ jobs:
 
       - name: SukiSU
         if: inputs.variant == 'sukisu'
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           cd ~/k
           git clone -q https://github.com/SukiSU-Nova/SukiSU-Nova KernelSU
           bash KernelSU/kernel/setup.sh "${{ inputs.suki_ref }}"
           git -C KernelSU log -1 --format='SukiSU %h %cd %s'
           M=KernelSU/kernel/Makefile
-          # Their Makefile versions via the GitHub API (main's commit count) at build time.
-          # Do that here, with a token, and hardcode it: the kleaf sandbox may have no network.
-          api=https://api.github.com/repos/SukiSU-Nova/SukiSU-Nova
-          n=$(curl -fsSI -H "Authorization: Bearer $GH_TOKEN" "$api/commits?sha=main&per_page=1" \
-                | grep -i '^link:' | sed -n 's/.*page=\([0-9]*\)>; rel="last".*/\1/p')
-          # (no local fallback: the clone's rev-list count is far lower than GitHub's, giving a bogus ~30007)
-          [ -n "$n" ] || { echo "::error::could not read SukiSU commit count from the GitHub API"; exit 1; }
-          V=$((30000 + n - $(sed -n 's/^VERSION_OFFSET *:= *//p' $M)))
-          tag=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" "$api/releases/latest" | python3 -c 'import json,sys;print(json.load(sys.stdin)["tag_name"].lstrip("v"))' || echo 3.0.0)
+          # Version: use SukiSU's official CI formula (ci.yml / release.yml / ksud build.rs):
+          #   30000 + count(origin/main) + 996
+          # NOT the kernel Makefile's 30000 + count - 4001 (gives ~30007 < manager's MINIMAL_SUPPORTED_KERNEL 32513).
+          n=$(git -C KernelSU rev-list --count refs/remotes/origin/main)
+          V=$((30000 + n + 996))
+          [ "$V" -ge 32513 ] || { echo "::error::KSU_VERSION $V below manager minimum 32513"; exit 1; }
+          tag=$(git -C KernelSU describe --tags --abbrev=0 --match 'v[0-9]*' origin/main 2>/dev/null | sed 's/^v//'); tag=${tag:-3.0.0}
           echo "KSU_VERSION=$V" >> "$GITHUB_ENV"
+          # hardcode (kleaf sandbox: no network, no .git) and stop the Makefile curling the GitHub API
           sed -i "s/^KSU_VERSION     :=.*/KSU_VERSION     := $V/; s/^VERSION_TAG     :=.*/VERSION_TAG     := $tag/; s|^CURL_BIN := .*|CURL_BIN := true|" $M
           grep -nE '^(KSU_VERSION|VERSION_TAG|CURL_BIN) ' $M
-          # susfs's selinuxfs.c hunk does `extern bool ksu_selinux_hide_enabled`; builtin-new made it static → link error
+          # susfs's selinuxfs.c hunk does `extern bool ksu_selinux_hide_enabled`; builtin-new declares it
+          # static in TWO places (feature/selinux_hide.c def + downstream/slow_avc_audit_defs.h tentative decl;
+          # ksu.c #includes both into one TU) → make it a real global
           sed -i 's/^static bool ksu_selinux_hide_enabled /bool ksu_selinux_hide_enabled /' KernelSU/kernel/feature/selinux_hide.c
-          grep -n '^bool ksu_selinux_hide_enabled ' KernelSU/kernel/feature/selinux_hide.c
+          sed -i 's/^static bool ksu_selinux_hide_enabled;/extern bool ksu_selinux_hide_enabled;/' KernelSU/kernel/downstream/slow_avc_audit_defs.h
+          if grep -rn 'static bool ksu_selinux_hide_enabled' KernelSU/kernel; then echo "::error::still static"; exit 1; fi
           # susfs's exec/open/stat hunks use ksu_su_compat_enabled as a static key; builtin (not -new) has a bool → memory corruption
           grep -q 'DEFINE_STATIC_KEY_TRUE(ksu_su_compat_enabled)' KernelSU/kernel/feature/sucompat.c \
             || { echo "::error::ksu_su_compat_enabled is not a static key in this SukiSU ref"; exit 1; }
