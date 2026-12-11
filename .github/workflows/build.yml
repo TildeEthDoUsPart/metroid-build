@@ -87,6 +87,9 @@ jobs:
           cd ~/k/common
           # Protected exports would stop vendor modules (wifi…) binding to symbols KSU/SUSFS touch
           rm -f android/abi_gki_protected_exports_*
+          # …and drop the BUILD.bazel references, or bazel fails on the missing input
+          sed -i '/"protected_exports_list": "android\/abi_gki_protected_exports_/d' BUILD.bazel
+          if grep -n protected_exports_list BUILD.bazel; then echo "::error::protected_exports_list still referenced"; exit 1; fi
           # Stay "-gf0987337fa35", not "-gf0987337fa35-dirty"
           sed -i "s/printf '%s' -dirty/printf '%s' ''/" scripts/setlocalversion
           # KSU/SUSFS symbols aren't in gki_defconfig; skip the savedefconfig equality check
