@@ -92,6 +92,11 @@ jobs:
           if grep -n protected_exports_list BUILD.bazel; then echo "::error::protected_exports_list still referenced"; exit 1; fi
           # Stay "-gf0987337fa35", not "-gf0987337fa35-dirty"
           sed -i "s/printf '%s' -dirty/printf '%s' ''/" scripts/setlocalversion
+          # kleaf's default path (--kleaf_localversion) ignores setlocalversion and runs its own
+          # git status → "-dirty". Its supported override: a preset SCMVERSION in workspace_status.json
+          short=$(git rev-parse --short=12 HEAD)
+          printf '{"SCMVERSION": "-g%s-ab%s"}\n' "$short" "${{ inputs.build_number }}" > workspace_status.json
+          cat workspace_status.json
           # KSU/SUSFS symbols aren't in gki_defconfig; skip the savedefconfig equality check
           sed -i 's/check_defconfig//' build.config.gki
           printf 'CONFIG_KSU=y\nCONFIG_KSU_SUSFS=y\n' >> arch/arm64/configs/gki_defconfig
