@@ -1,4 +1,4 @@
-name: Metroid GKI + KernelSU + SUSFS
+name: Metroid GKI + KernelSU/SukiSU + SUSFS
 
 # Nothing Phone (3) "Metroid" ships an unmodified Google GKI android15-6.6 kernel.
 # Defaults match Metroid_C5.0-260819-1642:
@@ -18,9 +18,17 @@ on:
       manifest_branch:
         description: "kernel/manifest branch used for the toolchain"
         default: "common-android15-6.6-2026-07"
+      variant:
+        description: "Root implementation (must match the manager app you use)"
+        type: choice
+        options: [sukisu, kernelsu]
+        default: sukisu
       ksu_ref:
-        description: "tiann/KernelSU commit (must take the susfs KSU patch cleanly)"
+        description: "kernelsu: tiann/KernelSU commit (must take the susfs KSU patch cleanly)"
         default: "dc37f2c"
+      suki_ref:
+        description: "sukisu: SukiSU-Nova commit (builtin-new branch; susfs is native there)"
+        default: "5a3ec4145059ed2c4f22c70a16a28a616e104c33"
       susfs_ref:
         description: "susfs4ksu gki-android15-6.6 commit"
         default: "d04eb3aea3afe4e56863b5e6d4cdc25eca935e3e"
@@ -58,7 +66,37 @@ jobs:
           grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) ' common/Makefile
           df -h /
 
+      - name: SukiSU
+        if: inputs.variant == 'sukisu'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd ~/k
+          git clone -q https://github.com/SukiSU-Nova/SukiSU-Nova KernelSU
+          bash KernelSU/kernel/setup.sh "${{ inputs.suki_ref }}"
+          git -C KernelSU log -1 --format='SukiSU %h %cd %s'
+          M=KernelSU/kernel/Makefile
+          # Their Makefile versions via the GitHub API (main's commit count) at build time.
+          # Do that here, with a token, and hardcode it: the kleaf sandbox may have no network.
+          api=https://api.github.com/repos/SukiSU-Nova/SukiSU-Nova
+          n=$(curl -fsSI -H "Authorization: Bearer $GH_TOKEN" "$api/commits?sha=main&per_page=1" \
+                | grep -i '^link:' | sed -n 's/.*page=\([0-9]*\)>; rel="last".*/\1/p')
+          # (no local fallback: the clone's rev-list count is far lower than GitHub's, giving a bogus ~30007)
+          [ -n "$n" ] || { echo "::error::could not read SukiSU commit count from the GitHub API"; exit 1; }
+          V=$((30000 + n - $(sed -n 's/^VERSION_OFFSET *:= *//p' $M)))
+          tag=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" "$api/releases/latest" | python3 -c 'import json,sys;print(json.load(sys.stdin)["tag_name"].lstrip("v"))' || echo 3.0.0)
+          echo "KSU_VERSION=$V" >> "$GITHUB_ENV"
+          sed -i "s/^KSU_VERSION     :=.*/KSU_VERSION     := $V/; s/^VERSION_TAG     :=.*/VERSION_TAG     := $tag/; s|^CURL_BIN := .*|CURL_BIN := true|" $M
+          grep -nE '^(KSU_VERSION|VERSION_TAG|CURL_BIN) ' $M
+          # susfs's selinuxfs.c hunk does `extern bool ksu_selinux_hide_enabled`; builtin-new made it static → link error
+          sed -i 's/^static bool ksu_selinux_hide_enabled /bool ksu_selinux_hide_enabled /' KernelSU/kernel/feature/selinux_hide.c
+          grep -n '^bool ksu_selinux_hide_enabled ' KernelSU/kernel/feature/selinux_hide.c
+          # susfs's exec/open/stat hunks use ksu_su_compat_enabled as a static key; builtin (not -new) has a bool → memory corruption
+          grep -q 'DEFINE_STATIC_KEY_TRUE(ksu_su_compat_enabled)' KernelSU/kernel/feature/sucompat.c \
+            || { echo "::error::ksu_su_compat_enabled is not a static key in this SukiSU ref"; exit 1; }
+
       - name: KernelSU
+        if: inputs.variant == 'kernelsu'
         run: |
           cd ~/k
           git clone -q https://github.com/tiann/KernelSU KernelSU   # full history: version = 30000 + commit count
@@ -77,7 +115,10 @@ jobs:
           git -C susfs checkout -q "${{ inputs.susfs_ref }}"
           P=susfs/kernel_patches
           grep -m1 SUSFS_VERSION $P/include/linux/susfs.h
-          (cd KernelSU && patch -p1 --no-backup-if-mismatch < ../$P/KernelSU/10_enable_susfs_for_ksu.patch)
+          # SukiSU carries susfs support natively; the KSU-side patch is for tiann/KernelSU only
+          if [ "${{ inputs.variant }}" = kernelsu ]; then
+            (cd KernelSU && patch -p1 --no-backup-if-mismatch < ../$P/KernelSU/10_enable_susfs_for_ksu.patch)
+          fi
           cp $P/fs/* common/fs/
           cp $P/include/linux/* common/include/linux/
           (cd common && patch -p1 --no-backup-if-mismatch < ../$P/50_add_susfs_in_gki-android15-6.6.patch)
@@ -148,12 +189,12 @@ jobs:
           {
             echo "common   ${{ inputs.common_commit }}"
             echo "ksu      $(git -C KernelSU rev-parse HEAD)  version $KSU_VERSION"
-            echo "susfs    $(git -C susfs rev-parse HEAD)  $(grep -m1 -o 'v[0-9.]*' susfs/kernel_patches/include/linux/susfs.h)"
+            echo "susfs    $(git -C susfs rev-parse HEAD)  $(grep -m1 SUSFS_VERSION susfs/kernel_patches/include/linux/susfs.h | grep -o 'v[0-9.]*')"
             echo "manifest ${{ inputs.manifest_branch }}"
           } | tee ~/up/build-info.txt
           (cd ~/up && sha256sum * > SHA256SUMS)
 
       - uses: actions/upload-artifact@v4
         with:
-          name: metroid-ksu-susfs-${{ inputs.build_number }}
+          name: metroid-${{ inputs.variant }}-susfs-${{ inputs.build_number }}
           path: ~/up/
